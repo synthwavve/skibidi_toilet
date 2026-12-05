@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 """
-Автоматическое развёртывание и полная проверка стенда Модуля А
+Автоматическое развёртывание и полная проверка стенда Модуля А (v2)
 (Observability: Grafana, Loki, Tempo, Mimir + Prometheus + Grafana Alloy + HotROD + Nginx)
 на гипервизоре Proxmox VE / Альт Виртуализация PVE.
 
 Запуск на хосте Proxmox от root:
-    python3 deploy_module_a.py
+    python3 deploy_module_a_v2.py
 
 Запуск прямо со своего компа (ALT Linux / Windows) — сам закинет ключ, скрипт (и addons.iso),
 развернёт всё на Proxmox, пропишет ~/.ssh/config на твоём компе и проверит доступ:
-    python3 deploy_module_a.py --pve root@10.0.70.236
+    python3 deploy_module_a_v2.py --pve root@10.0.70.236
 
 Рекомендуется в фоне (установка пакетов с зеркала может идти 25–35 минут):
-    nohup python3 -u deploy_module_a.py > /root/deploy.log 2>&1 &
+    nohup python3 -u deploy_module_a_v2.py > /root/deploy.log 2>&1 &
     tail -f /root/deploy.log
 
 Повторный запуск только проверок по заданиям 1–8 (без переустановки):
-    python3 deploy_module_a.py --keep-existing --from-step verify
+    python3 deploy_module_a_v2.py --keep-existing --from-step verify
 """
 
 import argparse
@@ -127,6 +127,7 @@ VM_USER = "altlinux"
 VM_PASSWORD = "P@ssw0rd"
 DEPLOY_KEY_PATH = "/root/.ssh/id_ed25519_deploy"
 TUNNEL_HOST_ALIAS = "tunnel-mod-a"    # Алиас в ~/.ssh/config для проброса портов (ssh -N tunnel-mod-a)
+PVE_JUMP_ALIAS = "pve-mod-a"          # Алиас в ~/.ssh/config для ProxyJump на Proxmox
 
 GRAFANA_ADMIN_USER = "admin"
 GRAFANA_ADMIN_PASS = "P@ssw0rd"
@@ -317,10 +318,10 @@ def log(msg: str) -> None:
 def run(cmd, check: bool = True, capture: bool = True) -> subprocess.CompletedProcess:
     if isinstance(cmd, list):
         printable = " ".join(shlex.quote(str(x)) for x in cmd)
-        res = subprocess.run(cmd, text=True, capture_output=capture)
+        res = subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", capture_output=capture)
     else:
         printable = cmd
-        res = subprocess.run(cmd, shell=True, text=True, capture_output=capture)
+        res = subprocess.run(cmd, shell=True, text=True, encoding="utf-8", errors="replace", capture_output=capture)
     if check and res.returncode != 0:
         err = res.stderr.strip() if res.stderr else ""
         out = res.stdout.strip() if res.stdout else ""
@@ -367,13 +368,13 @@ def ssh_exec(
         "-o", "ConnectTimeout=10",
     ]
     if key_path:
-        cmd.extend(["-i", str(key_path)])
+        cmd.extend(["-i", str(key_path), "-o", "IdentitiesOnly=yes"])
     if extra_opts:
         cmd.extend(extra_opts)
     cmd.extend([f"{user}@{target}", "bash -s"])
 
     if not stream:
-        res = subprocess.run(cmd, input=script, text=True, capture_output=True)
+        res = subprocess.run(cmd, input=script, text=True, encoding="utf-8", errors="replace", capture_output=True)
         if check and res.returncode != 0:
             raise RuntimeError(
                 f"Ошибка SSH на {user}@{target} (код {res.returncode}):\n"
@@ -412,6 +413,7 @@ def scp_to(ip: str, local_path: str, remote_path: str, user: str = VM_USER) -> N
     run([
         "scp",
         "-i", DEPLOY_KEY_PATH,
+        "-o", "IdentitiesOnly=yes",
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
         "-o", "BatchMode=yes",
@@ -598,6 +600,27 @@ def resolve_network_plan(
     return bridge_name, subnet_cidr, gw, resolved
 
 
+_SSH_PUBKEY_RE = re.compile(
+    r"^(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-[a-z0-9-]+@openssh\.com)\s+[A-Za-z0-9+/=]+(?:\s+\S.*)?$"
+)
+
+
+def extract_ssh_pubkey(line: str) -> str | None:
+    """Извлекает чистый публичный SSH-ключ из строки (отсекая комментарии, пустые строки и мусор)."""
+    cleaned = line.strip()
+    if not cleaned or cleaned.startswith("#"):
+        return None
+    m = _SSH_PUBKEY_RE.match(cleaned)
+    if m:
+        return m.group(0).strip()
+    # Если перед ключом были SSH-опции (например, from="..." ssh-ed25519 AAAA...), пробуем найти начало типа ключа
+    m_inner = re.search(
+        r"(?:^|\s)((?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-[a-z0-9-]+@openssh\.com)\s+[A-Za-z0-9+/=]+(?:\s+\S.*)?)$",
+        cleaned,
+    )
+    return m_inner.group(1).strip() if m_inner else None
+
+
 def ensure_deploy_ssh_keys() -> str:
     """Создаёт ключ деплоя и собирает все публичные ключи (включая authorized_keys с PVE) для Cloud-Init."""
     key_path = Path(DEPLOY_KEY_PATH)
@@ -607,14 +630,31 @@ def ensure_deploy_ssh_keys() -> str:
         run(["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "pve-deploy", "-f", str(key_path)])
 
     keys: list[str] = []
-    keys.append(key_path.with_suffix(".pub").read_text().strip())
+    seen_blobs: set[tuple[str, str]] = set()
 
-    for extra_pub in [Path("/root/.ssh/id_ed25519.pub"), Path("/root/.ssh/authorized_keys")]:
+    def _add_key(raw_line: str) -> None:
+        pk = extract_ssh_pubkey(raw_line)
+        if not pk:
+            return
+        parts = pk.split()
+        if len(parts) < 2:
+            return
+        sig = (parts[0], parts[1])
+        if sig not in seen_blobs:
+            seen_blobs.add(sig)
+            keys.append(pk)
+
+    _add_key(key_path.with_suffix(".pub").read_text(encoding="utf-8", errors="ignore"))
+
+    for extra_pub in [
+        Path("/root/.ssh/id_ed25519.pub"),
+        Path("/root/.ssh/id_rsa.pub"),
+        Path("/root/.ssh/id_ecdsa.pub"),
+        Path("/root/.ssh/authorized_keys"),
+    ]:
         if extra_pub.exists():
-            for line in extra_pub.read_text(errors="ignore").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#") and line not in keys:
-                    keys.append(line)
+            for line in extra_pub.read_text(encoding="utf-8", errors="ignore").splitlines():
+                _add_key(line)
 
     return "\n".join(keys) + "\n"
 
@@ -1021,10 +1061,11 @@ if __name__ == "__main__":
 '''
 
 
-def configure_base_vm(ip: str, hostname: str, hosts_entries: str) -> None:
-    """Настройка hostname, /etc/hosts, sudo, жёсткого SSH и выбор быстрого зеркала ALT."""
+def configure_base_vm(ip: str, hostname: str, hosts_entries: str, ssh_keys_content: str = "") -> None:
+    """Настройка hostname, /etc/hosts, sudo, authorized_keys, жёсткого SSH и выбор быстрого зеркала ALT."""
     log(f"Базовая настройка ОС, SSH и подбор быстрого зеркала на {hostname} ({ip})...")
     hosts_b64 = base64.b64encode(hosts_entries.encode()).decode()
+    ssh_keys_b64 = base64.b64encode(ssh_keys_content.encode()).decode()
     helper_b64 = base64.b64encode(FAST_APT_HELPER_CODE.encode()).decode()
     mirrors_cfg_json = json.dumps({
         "mirrors": ALT_P11_MIRRORS,
@@ -1045,6 +1086,21 @@ echo {hosts_b64} | base64 -d | sudo tee /etc/hosts >/dev/null
 echo '{VM_USER} ALL=(ALL) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/{VM_USER} >/dev/null
 sudo chmod 0440 /etc/sudoers.d/{VM_USER}
 
+VM_HOME=$(eval echo ~{shlex.quote(VM_USER)})
+mkdir -p "$VM_HOME/.ssh"
+chmod 700 "$VM_HOME/.ssh"
+touch "$VM_HOME/.ssh/authorized_keys"
+if [ -n "{ssh_keys_b64}" ]; then
+    [ ! -s "$VM_HOME/.ssh/authorized_keys" ] || [ -z "$(tail -c1 "$VM_HOME/.ssh/authorized_keys")" ] || echo "" >> "$VM_HOME/.ssh/authorized_keys"
+    echo {ssh_keys_b64} | base64 -d | while IFS= read -r kline || [ -n "$kline" ]; do
+        [ -n "$kline" ] || continue
+        grep -qxF "$kline" "$VM_HOME/.ssh/authorized_keys" 2>/dev/null || echo "$kline" >> "$VM_HOME/.ssh/authorized_keys"
+    done
+fi
+chmod 600 "$VM_HOME/.ssh/authorized_keys"
+chown -R {shlex.quote(VM_USER)}:{shlex.quote(VM_USER)} "$VM_HOME/.ssh"
+command -v restorecon >/dev/null 2>&1 && sudo restorecon -R "$VM_HOME/.ssh" >/dev/null 2>&1 || true
+
 SSHD_CFG="/etc/openssh/sshd_config"
 [ -f "$SSHD_CFG" ] || SSHD_CFG="/etc/ssh/sshd_config"
 SSHD_DIR="$(dirname "$SSHD_CFG")/sshd_config.d"
@@ -1058,12 +1114,17 @@ EOF
 for f in "$SSHD_CFG" "$SSHD_DIR"/*.conf; do
     [ -f "$f" ] || continue
     [ "$(basename "$f")" = "00-hardening.conf" ] && continue
-    sudo sed -i -E 's/^#?PermitRootLogin.*/PermitRootLogin no/' "$f"
-    sudo sed -i -E 's/^#?PasswordAuthentication.*/PasswordAuthentication no/' "$f"
-    sudo sed -i -E 's/^#?KbdInteractiveAuthentication.*/KbdInteractiveAuthentication no/' "$f"
+    sudo sed -i -E 's/^[[:space:]]*#?[[:space:]]*PermitRootLogin.*/PermitRootLogin no/' "$f"
+    sudo sed -i -E 's/^[[:space:]]*#?[[:space:]]*PasswordAuthentication.*/PasswordAuthentication no/' "$f"
+    sudo sed -i -E 's/^[[:space:]]*#?[[:space:]]*KbdInteractiveAuthentication.*/KbdInteractiveAuthentication no/' "$f"
+    sudo sed -i -E 's/^[[:space:]]*#?[[:space:]]*ChallengeResponseAuthentication.*/ChallengeResponseAuthentication no/' "$f"
+    sudo sed -i -E 's/^[[:space:]]*#?[[:space:]]*PubkeyAuthentication.*/PubkeyAuthentication yes/' "$f"
 done
 sudo grep -q '^PermitRootLogin' "$SSHD_CFG" || echo 'PermitRootLogin no' | sudo tee -a "$SSHD_CFG" >/dev/null
 sudo grep -q '^PasswordAuthentication' "$SSHD_CFG" || echo 'PasswordAuthentication no' | sudo tee -a "$SSHD_CFG" >/dev/null
+sudo grep -q '^KbdInteractiveAuthentication' "$SSHD_CFG" || echo 'KbdInteractiveAuthentication no' | sudo tee -a "$SSHD_CFG" >/dev/null
+sudo grep -q '^PubkeyAuthentication' "$SSHD_CFG" || echo 'PubkeyAuthentication yes' | sudo tee -a "$SSHD_CFG" >/dev/null
+sudo sshd -t
 sudo systemctl restart sshd
 
 for i in $(seq 1 30); do
@@ -1694,6 +1755,24 @@ def provision_grafana_dashboard_and_alerts(ip_mon: str) -> None:
     log(f"Дашборд '{GRAFANA_DASHBOARD_TITLE}' и алерты созданы.")
 
 
+def get_null_known_hosts() -> str:
+    if os.name == "nt" and not os.environ.get("MSYSTEM"):
+        return "NUL"
+    return "/dev/null"
+
+
+def format_ssh_identity_file(identity_file: str) -> str:
+    """Форматирует путь IdentityFile так, чтобы он надёжно работал в OpenSSH на Windows и Linux."""
+    p = Path(identity_file)
+    try:
+        home_ssh = (Path.home() / ".ssh").resolve()
+        rel = p.resolve().relative_to(home_ssh)
+        return f"~/.ssh/{rel.as_posix()}"
+    except Exception:
+        s = p.as_posix() if os.name == "nt" else str(p)
+        return f'"{s}"' if " " in s else s
+
+
 def update_ssh_config_block(
     cfg_path: Path,
     vms: dict[str, dict],
@@ -1702,9 +1781,9 @@ def update_ssh_config_block(
     tunnel_alias: str | None = None,
     tunnel_forwards: list[tuple[int, str, int]] | None = None,
 ) -> None:
-    """Обновляет секцию алиасов (и туннеля проброса портов) Модуля А в указанном SSH config."""
+    """Обновляет секцию алиасов (jump-хоста и туннеля проброса портов) Модуля А в указанном SSH config."""
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = cfg_path.read_text(errors="ignore") if cfg_path.exists() else ""
+    existing = cfg_path.read_text(encoding="utf-8", errors="ignore") if cfg_path.exists() else ""
     start_marker = "# === MODULE A HOSTS ==="
     end_marker = "# === END MODULE A HOSTS ==="
 
@@ -1720,6 +1799,8 @@ def update_ssh_config_block(
 
     # Удаляем возможные старые неуправляемые блоки Host с теми же именами, чтобы они не конфликтовали
     target_hosts = {vms[r]["name"] for r in ("mon", "prom", "app")}
+    if proxy_jump:
+        target_hosts.add(PVE_JUMP_ALIAS)
     if tunnel_alias:
         target_hosts.add(tunnel_alias)
     cleaned_lines: list[str] = []
@@ -1729,24 +1810,44 @@ def update_ssh_config_block(
         if m_host:
             hosts_in_line = set(m_host.group(1).split())
             skip_block = bool(hosts_in_line & target_hosts)
+        elif re.match(r"^\s*Match\b", raw, re.IGNORECASE):
+            skip_block = False
         if not skip_block:
             cleaned_lines.append(raw)
     rest = "\n".join(cleaned_lines).strip()
 
-    null_kh = "NUL" if os.name == "nt" else "/dev/null"
+    null_kh = get_null_known_hosts()
+    fmt_id = format_ssh_identity_file(identity_file)
     lines = [start_marker]
+
+    jump_alias: str | None = None
+    if proxy_jump:
+        pve_user, pve_host = proxy_jump.split("@", 1) if "@" in proxy_jump else ("root", proxy_jump)
+        jump_alias = PVE_JUMP_ALIAS
+        lines.extend([
+            f"Host {jump_alias}",
+            f"    HostName {pve_host}",
+            f"    User {pve_user}",
+            f"    IdentityFile {fmt_id}",
+            "    IdentitiesOnly yes",
+            "    StrictHostKeyChecking no",
+            f"    UserKnownHostsFile {null_kh}",
+            "",
+        ])
+
     for role in ("mon", "prom", "app"):
         v = vms[role]
         lines.extend([
             f"Host {v['name']}",
             f"    HostName {v['ip']}",
             f"    User {VM_USER}",
-            f"    IdentityFile {identity_file}",
+            f"    IdentityFile {fmt_id}",
+            "    IdentitiesOnly yes",
             "    StrictHostKeyChecking no",
             f"    UserKnownHostsFile {null_kh}",
         ])
-        if proxy_jump:
-            lines.append(f"    ProxyJump {proxy_jump}")
+        if jump_alias:
+            lines.append(f"    ProxyJump {jump_alias}")
         lines.append("")
 
     if proxy_jump and tunnel_alias and tunnel_forwards:
@@ -1755,7 +1856,8 @@ def update_ssh_config_block(
             f"Host {tunnel_alias}",
             f"    HostName {pve_host}",
             f"    User {pve_user}",
-            f"    IdentityFile {identity_file}",
+            f"    IdentityFile {fmt_id}",
+            "    IdentitiesOnly yes",
             "    StrictHostKeyChecking no",
             f"    UserKnownHostsFile {null_kh}",
             "    ServerAliveInterval 30",
@@ -1863,9 +1965,13 @@ def run_full_verification(vms: dict[str, dict]) -> bool:
         for v in (mon, prom, app):
             r_sshd = ssh_exec(v["ip"], "sudo sshd -T | grep -E '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication) '", check=False)
             txt = r_sshd.stdout.lower()
-            if "passwordauthentication no" not in txt or "permitrootlogin no" not in txt:
+            if (
+                "passwordauthentication no" not in txt
+                or "kbdinteractiveauthentication no" not in txt
+                or "permitrootlogin no" not in txt
+            ):
                 failed.append(v["name"])
-        return (not failed), ("PasswordAuthentication no / PermitRootLogin no активны" if not failed else f"не задано на {failed}")
+        return (not failed), ("PasswordAuthentication no / KbdInteractiveAuthentication no / PermitRootLogin no активны" if not failed else f"не задано на {failed}")
 
     check_item(results, "Задание 1", "Созданы 3 ВМ (mon/prom/app) и находятся в статусе running", chk_vms_running)
     check_item(results, "Задание 1", "Характеристики ВМ соответствуют требованиям (4 CPU / 4 GB RAM / 40 GB)", chk_vm_specs)
@@ -2078,20 +2184,141 @@ def run_full_verification(vms: dict[str, dict]) -> bool:
     return passed == total
 
 
-def ensure_workstation_ssh_key() -> tuple[Path, str]:
-    """Возвращает (private_key_path, public_key_text) на рабочей станции; создаёт id_ed25519 при отсутствии."""
+def _is_ssh_key_unencrypted(priv: Path) -> bool:
+    """Проверяет, что приватный SSH-ключ не защищён парольной фразой."""
+    try:
+        res = subprocess.run(
+            ["ssh-keygen", "-y", "-P", "", "-f", str(priv)],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+def _fix_windows_key_permissions(priv: Path) -> None:
+    """На Windows ограничивает ACL приватного ключа только текущим пользователем, SYSTEM и Administrators."""
+    if os.name != "nt":
+        return
+    try:
+        who = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+        )
+        user_sid = ""
+        if who.returncode == 0 and "," in who.stdout:
+            user_sid = who.stdout.strip().splitlines()[0].split(",")[-1].strip().strip('"')
+        grants = ["*S-1-5-18:F", "*S-1-5-32-544:F"]
+        if user_sid.startswith("S-1-"):
+            grants.append(f"*{user_sid}:F")
+        else:
+            user_name = os.environ.get("USERNAME", "")
+            if user_name:
+                grants.append(f"{user_name}:F")
+        cmd = ["icacls", str(priv), "/inheritance:r"]
+        for g in grants:
+            cmd.extend(["/grant:r", g])
+        subprocess.run(cmd, capture_output=True, text=True)
+    except OSError:
+        pass
+
+
+def _test_pve_key_auth(priv: Path, pve_target: str, ssh_common: list[str]) -> tuple[bool, str]:
+    """Проверяет беспарольный вход на Proxmox по конкретному ключу (и при необходимости чинит ACL на Windows)."""
+    cmd = [
+        "ssh", "-i", str(priv), "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+        *ssh_common, pve_target, "echo PVE_OK",
+    ]
+    chk = subprocess.run(cmd, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", capture_output=True)
+    if chk.returncode == 0 and "PVE_OK" in chk.stdout:
+        return True, ""
+    err = (chk.stderr or "") + "\n" + (chk.stdout or "")
+    if os.name == "nt" and any(m in err.lower() for m in ("too open", "bad permissions", "ignored")):
+        log(f"Исправляю права доступа (ACL) на SSH-ключ {priv} для Windows OpenSSH...")
+        _fix_windows_key_permissions(priv)
+        chk2 = subprocess.run(cmd, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", capture_output=True)
+        if chk2.returncode == 0 and "PVE_OK" in chk2.stdout:
+            return True, ""
+        err = (chk2.stderr or "") + "\n" + (chk2.stdout or "")
+    return False, err.strip()
+
+
+def select_workstation_ssh_key(pve_target: str, ssh_common: list[str]) -> tuple[Path, str, bool]:
+    """
+    Подбирает рабочий беспарольный SSH-ключ на рабочей станции:
+    1. Сначала ищет среди уже имеющихся беспарольных ключей тот, который уже авторизован на Proxmox.
+    2. Если ни один не авторизован — берёт существующий беспарольный ключ или создаёт новый без passphrase.
+    Возвращает (private_key_path, public_key_text, already_authorized_on_pve).
+    """
     ssh_dir = Path.home() / ".ssh"
     ssh_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("id_ed25519", "id_rsa"):
-        priv = ssh_dir / name
-        pub = ssh_dir / f"{name}.pub"
-        if priv.exists() and pub.exists():
-            return priv, pub.read_text(encoding="utf-8", errors="ignore").strip()
+    if os.name != "nt":
+        try:
+            ssh_dir.chmod(0o700)
+        except OSError:
+            pass
 
-    priv = ssh_dir / "id_ed25519"
-    log(f"Генерация SSH-ключа на рабочей станции: {priv}...")
+    preferred_names = ["id_ed25519_mod_a", "id_ed25519", "id_rsa", "id_ecdsa"]
+    seen_paths: set[Path] = set()
+    candidates: list[tuple[Path, str]] = []
+
+    def _consider(priv: Path) -> None:
+        pub = priv.with_name(priv.name + ".pub")
+        rp = priv.resolve()
+        if rp in seen_paths or not priv.is_file() or not pub.is_file():
+            return
+        seen_paths.add(rp)
+        pub_txt = extract_ssh_pubkey(pub.read_text(encoding="utf-8", errors="ignore"))
+        if pub_txt:
+            candidates.append((priv, pub_txt))
+
+    for name in preferred_names:
+        _consider(ssh_dir / name)
+    for pub_file in sorted(ssh_dir.glob("*.pub")):
+        _consider(pub_file.with_suffix(""))
+
+    unencrypted: list[tuple[Path, str]] = [
+        (priv, pub_txt) for priv, pub_txt in candidates if _is_ssh_key_unencrypted(priv)
+    ]
+
+    # 1. Проверяем, не подходит ли какой-то из существующих ключей уже сейчас (без ввода пароля)
+    for priv, pub_txt in unencrypted:
+        ok, _ = _test_pve_key_auth(priv, pve_target, ssh_common)
+        if ok:
+            return priv, pub_txt, True
+
+    # 2. Ни один существующий ключ не подошёл — выбираем лучший беспарольный или создаём новый
+    if unencrypted:
+        # Предпочитаем стандартный id_ed25519 / id_rsa, если он есть среди беспарольных
+        for pref in ("id_ed25519", "id_rsa", "id_ed25519_mod_a"):
+            for priv, pub_txt in unencrypted:
+                if priv.name == pref:
+                    return priv, pub_txt, False
+        return unencrypted[0][0], unencrypted[0][1], False
+
+    new_name = "id_ed25519_mod_a" if (ssh_dir / "id_ed25519").exists() else "id_ed25519"
+    priv = ssh_dir / new_name
+    if new_name == "id_ed25519_mod_a" and candidates:
+        log(
+            f"Существующие ключи в {ssh_dir} защищены passphrase — создаю отдельный беспарольный ключ {priv}, "
+            "чтобы SSH к ВМ не запрашивал пароль/фразу..."
+        )
+    else:
+        log(f"Генерация SSH-ключа на рабочей станции: {priv}...")
     run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(priv)])
-    return priv, priv.with_suffix(".pub").read_text(encoding="utf-8").strip()
+    _fix_windows_key_permissions(priv)
+    pub_txt = extract_ssh_pubkey(priv.with_suffix(".pub").read_text(encoding="utf-8", errors="ignore"))
+    if not pub_txt:
+        raise RuntimeError(f"Не удалось прочитать публичный ключ {priv.with_suffix('.pub')}")
+    return priv, pub_txt, False
 
 
 def detect_workstation_network(pve_target: str, vm_subnet: str, ip_mon: str) -> dict:
@@ -2160,35 +2387,40 @@ def detect_workstation_network(pve_target: str, vm_subnet: str, ip_mon: str) -> 
 def run_workstation_mode(args) -> int:
     """Запускается на компьютере участника (ALT Linux / Windows) и полностью оркестрирует Proxmox по SSH."""
     pve_target = args.pve if "@" in args.pve else f"root@{args.pve}"
-    null_kh = "NUL" if os.name == "nt" else "/dev/null"
+    null_kh = get_null_known_hosts()
     ssh_common = ["-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={null_kh}"]
-    priv_key, pub_key = ensure_workstation_ssh_key()
+    priv_key, pub_key, already_authorized = select_workstation_ssh_key(pve_target, ssh_common)
     log(f"Использую SSH-ключ рабочей станции: {priv_key}")
+    ssh_id_opts = ["-i", str(priv_key), "-o", "IdentitiesOnly=yes", *ssh_common]
 
     # 1. Проверяем/добавляем наш публичный ключ на Proxmox
-    chk = subprocess.run(
-        ["ssh", "-i", str(priv_key), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", *ssh_common, pve_target, "echo PVE_OK"],
-        text=True,
-        capture_output=True,
-    )
-    if chk.returncode != 0 or "PVE_OK" not in chk.stdout:
+    if not already_authorized:
         log(f"Ключ ещё не добавлен на {pve_target}. Введите пароль от Proxmox один раз:")
-        safe_pub = shlex.quote(pub_key)
+        pub_b64 = base64.b64encode((pub_key + "\n").encode("utf-8")).decode("ascii")
         setup_key_cmd = (
             "mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
-            f"(grep -qxF {safe_pub} ~/.ssh/authorized_keys 2>/dev/null || echo {safe_pub} >> ~/.ssh/authorized_keys) && "
+            "touch ~/.ssh/authorized_keys && "
+            "[ ! -s ~/.ssh/authorized_keys ] || [ -z \"$(tail -c1 ~/.ssh/authorized_keys)\" ] || printf '\\n' >> ~/.ssh/authorized_keys && "
+            f"PUB=$(printf '%s' {shlex.quote(pub_b64)} | base64 -d | tr -d '\\r\\n') && "
+            "(grep -qxF \"$PUB\" ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' \"$PUB\" >> ~/.ssh/authorized_keys) && "
             "chmod 600 ~/.ssh/authorized_keys"
         )
         res_add = subprocess.run(["ssh", *ssh_common, pve_target, setup_key_cmd])
         if res_add.returncode != 0:
             raise RuntimeError(f"Не удалось добавить SSH-ключ на {pve_target}")
+        ok_after, err_after = _test_pve_key_auth(priv_key, pve_target, ssh_common)
+        if not ok_after:
+            raise RuntimeError(
+                f"Ключ добавлен на {pve_target}, но вход по ключу всё равно не работает:\n{err_after}"
+            )
 
     # 2. Если на Proxmox нет ни addons.iso, ни qcow2, а рядом со скриптом лежит ISO — загружаем
     script_path = Path(__file__).resolve()
+    remote_script = f"/root/{script_path.name}"
     local_iso = script_path.parent / ADDONS_ISO_NAME
     has_artifacts = subprocess.run(
         [
-            "ssh", "-i", str(priv_key), "-o", "BatchMode=yes", *ssh_common,
+            "ssh", *ssh_id_opts, "-o", "BatchMode=yes",
             pve_target,
             f"test -f /var/lib/vz/template/iso/{shlex.quote(ADDONS_ISO_NAME)} "
             f"-o -f /root/{shlex.quote(ADDONS_ISO_NAME)} "
@@ -2198,7 +2430,7 @@ def run_workstation_mode(args) -> int:
     )
     if has_artifacts.returncode != 0 and local_iso.is_file():
         log(f"На Proxmox не найден ISO/qcow2 — загружаю {local_iso.name} -> {pve_target}:/root/{ADDONS_ISO_NAME}...")
-        iso_res = subprocess.run(["scp", "-i", str(priv_key), *ssh_common, str(local_iso), f"{pve_target}:/root/{ADDONS_ISO_NAME}"])
+        iso_res = subprocess.run(["scp", *ssh_id_opts, str(local_iso), f"{pve_target}:/root/{ADDONS_ISO_NAME}"])
         if iso_res.returncode != 0:
             raise RuntimeError("Не удалось загрузить ISO на Proxmox")
 
@@ -2206,10 +2438,10 @@ def run_workstation_mode(args) -> int:
     cfg_src = Path(args.config) if args.config else (script_path.parent / "config.json")
     if cfg_src.is_file():
         log(f"Загрузка {cfg_src.name} на {pve_target}:/root/config.json...")
-        run(["scp", "-i", str(priv_key), *ssh_common, str(cfg_src), f"{pve_target}:/root/config.json"])
+        run(["scp", *ssh_id_opts, str(cfg_src), f"{pve_target}:/root/config.json"])
 
-    log(f"Загрузка {script_path.name} на {pve_target}:/root/deploy_module_a.py...")
-    run(["scp", "-i", str(priv_key), *ssh_common, str(script_path), f"{pve_target}:/root/deploy_module_a.py"])
+    log(f"Загрузка {script_path.name} на {pve_target}:{remote_script}...")
+    run(["scp", *ssh_id_opts, str(script_path), f"{pve_target}:{remote_script}"])
 
     forward_args: list[str] = []
     if args.storage:
@@ -2233,17 +2465,19 @@ def run_workstation_mode(args) -> int:
     if args.from_step != "all":
         forward_args.extend(["--from-step", args.from_step])
 
-    remote_cmd = "python3 -u /root/deploy_module_a.py " + " ".join(shlex.quote(a) for a in forward_args)
+    remote_cmd = f"python3 -u {shlex.quote(remote_script)} " + " ".join(shlex.quote(a) for a in forward_args)
     log(f"Запуск развёртывания на {pve_target}...")
-    deploy_rc = run_streaming(["ssh", "-i", str(priv_key), *ssh_common, pve_target, remote_cmd])
+    deploy_rc = run_streaming(["ssh", *ssh_id_opts, pve_target, remote_cmd])
 
     # 4. Получаем реальную сетевую карту ВМ, определяем сеть ПК и настраиваем ~/.ssh/config
-    plan_cmd = "python3 /root/deploy_module_a.py --print-plan-json " + " ".join(
+    plan_cmd = f"python3 {shlex.quote(remote_script)} --print-plan-json " + " ".join(
         shlex.quote(a) for a in forward_args if a not in ("--keep-existing",)
     )
     plan_proc = subprocess.run(
-        ["ssh", "-i", str(priv_key), "-o", "BatchMode=yes", *ssh_common, pve_target, plan_cmd],
+        ["ssh", *ssh_id_opts, "-o", "BatchMode=yes", pve_target, plan_cmd],
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
     )
     if plan_proc.returncode != 0 or not plan_proc.stdout.strip():
@@ -2266,10 +2500,12 @@ def run_workstation_mode(args) -> int:
     # Проверяем реальный прямой SSH (не просто TCP socket, который может перехватить TUN/VPN-туннель)
     direct_chk = subprocess.run(
         [
-            "ssh", "-i", str(priv_key), "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
-            *ssh_common, f"{VM_USER}@{ip_mon}", "echo DIRECT_OK",
+            "ssh", *ssh_id_opts, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
+            f"{VM_USER}@{ip_mon}", "echo DIRECT_OK",
         ],
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
     )
     direct_route = (direct_chk.returncode == 0 and "DIRECT_OK" in direct_chk.stdout)
@@ -2305,7 +2541,7 @@ def run_workstation_mode(args) -> int:
     log(f"Сеть ПК: {pc_net_desc} | Сеть ВМ: {plan['subnet']} -> {route_reason}.")
     log(
         f"Настроен {ws_ssh_cfg} на рабочей станции "
-        f"({'прямой доступ' if direct_route else f'ProxyJump {pve_target} + алиас туннеля {TUNNEL_HOST_ALIAS}'})."
+        f"({'прямой доступ' if direct_route else f'ProxyJump {PVE_JUMP_ALIAS} ({pve_target}) + алиас туннеля {TUNNEL_HOST_ALIAS}'})."
     )
 
     # 5. Проверяем доступ с самой рабочей станции
@@ -2315,13 +2551,21 @@ def run_workstation_mode(args) -> int:
         v = vms[role]
         res = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", v["name"], "hostname && sudo -n id -un"],
+            stdin=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
         )
         ok = res.returncode == 0 and "root" in res.stdout
         if not ok:
             ws_ok = False
-        emit(f"  [{'OK  ' if ok else 'FAIL'}] ssh {v['name']} (без указания user/IP + sudo NOPASSWD)")
+        detail = ""
+        if not ok:
+            err_txt = (res.stderr or res.stdout or "").strip().splitlines()
+            if err_txt:
+                detail = f" -> {' | '.join(err_txt[-2:])}"
+        emit(f"  [{'OK  ' if ok else 'FAIL'}] ssh {v['name']} (без указания user/IP + sudo NOPASSWD){detail}")
 
     if direct_route:
         for label, url in [
@@ -2435,9 +2679,10 @@ def _dispatch_main(args) -> int:
         else:
             qcow2_path, hotrod_tar, tempo_rpm = "", None, None
 
+        ssh_keys_content = ensure_deploy_ssh_keys() if start_idx <= steps_order.index("base") else ""
+
         if start_idx <= steps_order.index("vms"):
-            ssh_keys_content = ensure_deploy_ssh_keys()
-            with tempfile.NamedTemporaryFile("w", delete=False, prefix="pve_sshkeys_") as tf:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, prefix="pve_sshkeys_") as tf:
                 tf.write(ssh_keys_content)
                 ssh_keys_file = tf.name
 
@@ -2469,7 +2714,7 @@ def _dispatch_main(args) -> int:
             )
             for role in ("mon", "prom", "app"):
                 v = vms[role]
-                configure_base_vm(v["ip"], v["name"], hosts_entries)
+                configure_base_vm(v["ip"], v["name"], hosts_entries, ssh_keys_content)
 
         if start_idx <= steps_order.index("mon"):
             configure_mon(mon["ip"], mon["name"], tempo_rpm)
@@ -2496,4 +2741,3 @@ def _dispatch_main(args) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
