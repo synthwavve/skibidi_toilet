@@ -1,1 +1,136 @@
+{
+  "_описание": "Файл настроек для deploy_module_a.py (Модуль А). Можно редактировать любые параметры без изменения кода скрипта.",
+
+  "_блок_1_образы": "Поиск ISO рядом со скриптом и имена файлов внутри него (qcow2 и hotrod-image.tar берутся из addons.iso)",
+  "addons_iso_name": "addons.iso",
+  "iso_qcow2_filename": "alt-p11-cloud-x86_64.qcow2",
+  "iso_hotrod_tar_filename": "hotrod-image.tar",
+  "iso_tempo_rpm_filename": "tempo_3.0.3_linux_amd64.rpm",
+  "hotrod_fallback_image": "jaegertracing/example-hotrod:latest",
+  "tempo_version": "3.0.3",
+  "tempo_rpm_url": "https://github.com/grafana/tempo/releases/download/v3.0.3/tempo_3.0.3_linux_amd64.rpm",
+
+  "_блок_2_proxmox_и_сеть": "Хранилище Proxmox, поиск существующей сети (VNet/моста) и автосоздание SDN если сеть не найдена",
+  "proxmox_storage": "local-lvm",
+  "proxmox_bridge": "cloud",
+  "search_bridge_names": [
+    "cloud",
+    "cloudz"
+  ],
+  "create_sdn_if_missing": true,
+  "create_sdn_zone_name": "cloudz",
+  "create_sdn_vnet_name": "cloud",
+  "create_sdn_snat": true,
+
+  "_блок_3_ip_и_dns": "Если subnet_cidr и gateway_ip пустые — берутся из найденной сети (или default_new_* при создании новой SDN)",
+  "subnet_cidr": "",
+  "gateway_ip": "",
+  "default_new_subnet_cidr": "10.10.10.0/24",
+  "default_new_gateway_ip": "10.10.10.1",
+  "dns_server": "77.88.8.8",
+
+  "_блок_4_характеристики_вм": "Ресурсы каждой ВМ (по заданию Модуля А: 4 CPU, 4096 MB RAM, 40G диск)",
+  "vm_defaults": {
+    "cores": 4,
+    "sockets": 1,
+    "memory_mb": 4096,
+    "disk_size": "40G",
+    "cpu_type": "x86-64-v2-AES"
+  },
+
+  "_блок_5_виртуальные_машины": "VMID, имена ВМ и последний октет IP (если ip пустой — подставляется <подсеть>.<ip_octet>)",
+  "vms": {
+    "mon": {
+      "vmid": 100,
+      "name": "mon01",
+      "ip": "",
+      "ip_octet": 10
+    },
+    "prom": {
+      "vmid": 101,
+      "name": "prom01",
+      "ip": "",
+      "ip_octet": 11
+    },
+    "app": {
+      "vmid": 102,
+      "name": "app01",
+      "ip": "",
+      "ip_octet": 12
+    }
+  },
+
+  "_блок_6_доступы_ssh_и_grafana": "Пользователь ВМ (Cloud-Init), пароль Grafana и алиас SSH-туннеля для проброса портов",
+  "vm_user": "altlinux",
+  "vm_password": "P@ssw0rd",
+  "deploy_key_path": "/root/.ssh/id_ed25519_deploy",
+  "tunnel_host_alias": "tunnel-mod-a",
+  "grafana_admin_user": "admin",
+  "grafana_admin_pass": "P@ssw0rd",
+
+  "_блок_7_приложение_и_дашборд": "Имена контейнера/образа HotROD, дашборда и группы алертов в Grafana",
+  "hotrod_container_name": "hotrod",
+  "hotrod_image_name": "hotrod-app",
+  "hotrod_service_name": "hotrod",
+  "grafana_dashboard_title": "HotROD Application",
+  "grafana_dashboard_uid": "hotrod-application",
+  "grafana_alert_folder": "HotROD",
+  "grafana_alert_folder_uid": "hotrod-folder",
+  "grafana_alert_group": "hotrod-alerts",
+
+  "_блок_8_порты": "Порты всех разворачиваемых сервисов (также используются для проверки и туннеля)",
+  "ports": {
+    "grafana": 3000,
+    "loki": 3100,
+    "tempo_http": 3200,
+    "tempo_grpc": 9097,
+    "mimir_http": 9009,
+    "mimir_grpc": 9095,
+    "otlp_grpc": 4317,
+    "otlp_http": 4318,
+    "prometheus": 9090,
+    "alloy_http": 12345,
+    "hotrod": 8080,
+    "nginx": 80
+  },
+
+  "_блок_9_логи_и_зеркала": "Лог-файл рядом со скриптом, список зеркал ALT p11 и порог скорости (КБ/с) для автопереключения",
+  "log_file_name": "log.txt",
+  "log_append": false,
+  "min_mirror_speed_kbps": 500,
+  "mirror_test_bytes": 1048576,
+  "mirror_test_timeout": 8,
+  "alt_p11_mirrors": [
+    {
+      "name": "yandex-ru",
+      "url": "https://mirror.yandex.ru/altlinux",
+      "branch": "p11/branch"
+    },
+    {
+      "name": "docker-ru",
+      "url": "https://mirror.docker.ru/altlinux",
+      "branch": "p11/branch"
+    },
+    {
+      "name": "truenetwork-ru",
+      "url": "https://mirror.truenetwork.ru/altlinux",
+      "branch": "p11/branch"
+    },
+    {
+      "name": "alt-master-ru",
+      "url": "http://ftp.altlinux.org/pub/distributions/ALTLinux",
+      "branch": "p11/branch"
+    },
+    {
+      "name": "datacenter-by",
+      "url": "https://mirror.datacenter.by/pub/ALTLinux",
+      "branch": "p11/branch"
+    },
+    {
+      "name": "ipsl-fr",
+      "url": "http://distrib-coffee.ipsl.jussieu.fr/pub/linux/altlinux",
+      "branch": "p11/branch"
+    }
+  ]
+}
 
